@@ -7,6 +7,7 @@ Roda sozinho pelo GitHub Actions (.github/workflows/atualizar-receita.yml) ou à
     python scripts/atualizar_receita.py --teste x.csv  # só baixa e filtra, grava num CSV local
 
 Precisa de SUPABASE_URL e SUPABASE_SERVICE_KEY (no .env ou nos Secrets do GitHub).
+Se a base no ar já for a mais recente, termina sem baixar nada (use --forcar para refazer).
 A lista é substituída inteira a cada execução, e só depois que tudo deu certo.
 O repositório é público: o log mostra apenas contagens, nunca dados das lojas.
 """
@@ -67,12 +68,21 @@ def sem_acento(s: str) -> str:
 # ─── Download ─────────────────────────────────────────────────
 
 def mes_mais_recente() -> str:
-    resp = requests.request('PROPFIND', RF_WEBDAV, auth=RF_SHARE, headers={'Depth': '1'}, timeout=60)
-    resp.raise_for_status()
-    meses = sorted(set(re.findall(r'/webdav/(\d{4}-\d{2})/', resp.text)))
-    if not meses:
-        raise RuntimeError('Nenhuma pasta mensal encontrada no servidor da Receita')
-    return meses[-1]
+    """Pasta mensal mais nova no servidor da Receita, que às vezes fica instável: tenta algumas vezes."""
+    for tentativa in range(1, 6):
+        try:
+            resp = requests.request('PROPFIND', RF_WEBDAV, auth=RF_SHARE, headers={'Depth': '1'}, timeout=60)
+            resp.raise_for_status()
+            meses = sorted(set(re.findall(r'/webdav/(\d{4}-\d{2})/', resp.text)))
+            if meses:
+                return meses[-1]
+            log(f'Receita: nenhuma pasta mensal na listagem (tentativa {tentativa})')
+        except requests.RequestException as exc:
+            status = getattr(exc.response, 'status_code', None)
+            log(f'Receita indisponível (tentativa {tentativa}: {type(exc).__name__}'
+                f'{f", HTTP {status}" if status else ""}) — tentando de novo')
+        time.sleep(30 * tentativa)
+    raise RuntimeError('Servidor da Receita não respondeu depois de 5 tentativas')
 
 
 def baixar(mes: str, nome: str, pasta: str) -> str:
@@ -206,7 +216,19 @@ def total_atual() -> int:
     return int(resp.headers.get('Content-Range', '*/0').split('/')[-1] or 0)
 
 
-def enviar(rows: list[dict], mes: str, forcar: bool) -> None:
+def mes_no_supabase() -> str | None:
+    """Mês (AAAA-MM) da base que já está no ar; None se a tabela estiver vazia."""
+    resp = requests.get(f'{SUPABASE_URL}/rest/v1/{TABELA}',
+                        params={'select': 'referencia', 'order': 'referencia.desc', 'limit': 1},
+                        headers=sb_headers(), timeout=30)
+    if resp.status_code in (401, 403):
+        raise RuntimeError(f'Supabase recusou a chave (HTTP {resp.status_code}) — confira o SUPABASE_SERVICE_KEY')
+    resp.raise_for_status()
+    dados = resp.json()
+    return dados[0]['referencia'] if dados else None
+
+
+def enviar(rows: list[dict], mes: str, forcar: bool, manter: bool = False) -> None:
     atual = total_atual()
     # Proteção: base corrompida ou incompleta não pode apagar a lista boa que já está no ar
     if not forcar and atual and len(rows) < atual * 0.5:
@@ -218,6 +240,9 @@ def enviar(rows: list[dict], mes: str, forcar: bool) -> None:
                              headers=sb_headers(Prefer='resolution=merge-duplicates,return=minimal'))
         if not resp.ok:
             raise RuntimeError(f'Supabase recusou o lote {i // LOTE + 1} (HTTP {resp.status_code})')
+    if manter:
+        log(f'Supabase: {len(rows)} loja(s) gravada(s); antes havia {atual} — antigas mantidas (--manter)')
+        return
     # Só agora remove o que não está mais na base (fechou, mudou de atividade ou virou MEI)
     resp = requests.delete(f'{SUPABASE_URL}/rest/v1/{TABELA}', params={'referencia': f'neq.{mes}'},
                            headers=sb_headers(Prefer='return=minimal'), timeout=60)
@@ -230,7 +255,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--teste', metavar='ARQUIVO.csv', help='não grava no Supabase; salva o resultado neste CSV')
     ap.add_argument('--mes', help='pasta da Receita (AAAA-MM); padrão: a mais recente')
-    ap.add_argument('--forcar', action='store_true', help='grava mesmo se a lista nova for bem menor')
+    ap.add_argument('--forcar', action='store_true', help='refaz mesmo se a base no ar já for a mais recente e grava mesmo se a lista nova for bem menor')
+    ap.add_argument('--manter', action='store_true',
+                    help='não apaga as lojas que saíram da base; só insere as novas e atualiza as existentes')
     ap.add_argument('--de-csv', metavar='ARQUIVO.csv', help='grava no Supabase um CSV gerado antes com --teste')
     ap.add_argument('--ano-min', type=int, help=f'ano de abertura mínimo; padrão: {ANO_MIN}')
     args = ap.parse_args()
@@ -247,14 +274,24 @@ def main() -> int:
             log('CSV vazio — nada foi alterado.')
             return 1
         log(f'CSV: {len(rows)} loja(s) da base {rows[0]["referencia"]}')
-        enviar(rows, rows[0]['referencia'], args.forcar)
+        enviar(rows, rows[0]['referencia'], args.forcar, args.manter)
         return 0
 
-    mes = args.mes or mes_mais_recente()
     ano_min = args.ano_min or ANO_MIN
     if not 2000 <= ano_min <= date.today().year:
         log(f'--ano-min inválido: {ano_min}')
         return 1
+    if args.mes and not re.fullmatch(r'\d{4}-(0[1-9]|1[0-2])', args.mes):
+        log(f'--mes inválido: {args.mes} (use AAAA-MM)')
+        return 1
+    mes = args.mes or mes_mais_recente()
+    # Roda todo dia pelo GitHub: se a base no ar já é a mais recente, não baixa nada
+    if not (args.teste or args.mes or args.forcar):
+        no_ar = mes_no_supabase()
+        if no_ar == mes:
+            log(f'Base {mes} já está no Supabase — nada a fazer.')
+            return 0
+        log(f'Supabase está com a base {no_ar or "(vazia)"}; a Receita já publicou {mes}.')
     log(f'Base da Receita: {mes} — lojas de pneus e frotistas ativos abertos desde {ano_min}')
     with tempfile.TemporaryDirectory() as pasta:
         rows = montar(mes, pasta, ano_min)
@@ -270,7 +307,7 @@ def main() -> int:
             w.writerows(rows)
         log(f'Modo teste: resultado salvo em {args.teste}')
     else:
-        enviar(rows, mes, args.forcar)
+        enviar(rows, mes, args.forcar, args.manter)
     return 0
 
 
