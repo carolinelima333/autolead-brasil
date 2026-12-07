@@ -1,13 +1,14 @@
 # Atualiza a tabela lojas_receita (lojas de pneus e frotistas ativos abertos desde 2010)
 # com a base de CNPJ da Receita Federal, publicada uma vez por mês.
-# Roda nos dias 10 e 25 e também pelo botão "Run workflow" na aba Actions do GitHub.
+# Roda todo dia e também pelo botão "Run workflow" na aba Actions do GitHub. Quando a base no ar
+# já é a mais recente, termina em segundos; se a Receita estiver fora do ar, tenta de novo no dia seguinte.
 # Precisa do Secret SUPABASE_SERVICE_KEY (Settings → Secrets and variables → Actions).
 # O repositório é público: o script só escreve contagens no log, nunca dados das lojas.
 name: Atualizar lojas da Receita
 
 on:
   schedule:
-    - cron: '0 9 10,25 * *'   # 06:00 em Brasília
+    - cron: '0 9 * * *'   # todo dia, 06:00 em Brasília
   workflow_dispatch:
 
 permissions:
